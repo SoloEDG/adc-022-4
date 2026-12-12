@@ -37,6 +37,7 @@ python3 -m dptrain epsilon --q 0.125 --sigma 0.1 --steps 8 --delta 1e-5
 |---|---|---|
 | `plan` | 逻辑步样本集合与身份 | 采样游标/epoch |
 | `grads` | 线性模型前向、逐样本反向 | 参数只读 |
+| `tied` | 共享参数模型前向、逐样本净梯度 | 参数只读 |
 | `norms` | 跨参数范数与裁剪系数 | 无 |
 | `clip` | 裁剪、物理微批累积 | 逻辑步暂存 |
 | `noise` | 按地址生成噪声 | 无（由 key 决定） |
@@ -47,6 +48,33 @@ python3 -m dptrain epsilon --q 0.125 --sigma 0.1 --steps 8 --delta 1e-5
 
 各模块只通过公开函数/不可变消息交接，CLI 与测试是调用方。真实 2 进程路径
 由 `--workers 2`（数据并行）或 `--mode shard --workers 2`（参数分片）触发。
+
+## 共享参数（tied）模型
+
+`dptrain/tied.py` 实现输入词嵌入与输出投影复用同一张权重表 `W`
+（`classes x dim`）的模型。前向为 `h = W[token]`（嵌入）、`z = W h + b`
+（投影），损失为交叉熵。关键在于：同一张表在反向中被求导两次，引擎把
+两次贡献**先按样本合成净梯度** `g_W = g_proj + g_emb`，再对整张表计一次
+范数与裁剪。若按“每个参数出现一次”的旧布局把表存两份、分别计范数，裁剪
+系数会偏小，训练与隐私账本随之对不上——净梯度布局从语义上避免了这一点。
+
+扁平逐样本梯度为 `[g_W.ravel(), d]`，共享表恰好出现一次。因此参数分片只是
+对**已合成**的净梯度做不相交切片：范数的跨分片平方和归约对整张表恰好计
+一次，改变分片数不会把同一参数的净贡献切开重复计入。`dptrain/tied_engine.py`
+复用与线性引擎完全相同的链路（抽样 → 逐样本梯度 → 跨参数范数 → 裁剪 →
+跨进程汇合 → 加噪提交 → 隐私账本），`dptrain/reference.py` 提供独立的逐样本
+循环参照与中心差分对照。
+
+```sh
+python3 -m dptrain train-tied --steps 8 --batch 64 --workers 1 \
+    --sigma 0.1 --clip 1.0 --lr 0.5 --seed 7
+python3 -m dptrain train-tied --steps 8 --batch 64 --mode shard --workers 3 \
+    --sigma 0.1 --clip 1.0 --seed 7
+```
+
+在 16 类、8 维、256 条记录的固定种子负载上，验收探针（`tests/test_tied.py`）
+断言：逐样本范数与参照差 ≤ 1e-10；裁剪后单步更新在单进程 / 2 分片 / 3 分片
+之间差 ≤ 1e-12；单步耗时 ≤ 同规模线性基线的 3 倍；峰值工作集 ≤ 48 MiB。
 
 ## 数据与数值
 

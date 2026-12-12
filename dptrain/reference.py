@@ -13,6 +13,7 @@ import numpy as np
 
 from . import grads as grads_mod
 from . import norms as norms_mod
+from . import tied as tied_mod
 from .data import Dataset
 from .types import StepPlan
 
@@ -42,6 +43,58 @@ def dense_sample_norms(plan: StepPlan, params: np.ndarray, data: Dataset,
 def sample_gradient(record: int, params: np.ndarray, data: Dataset, classes: int, dim: int) -> np.ndarray:
     p = grads_mod.unflatten(params, classes, dim)
     return grads_mod.loss_and_grad_single(p, data.x[record], int(data.y[record]))[1]
+
+
+# ----------------------------------------------------------------------
+# tied embedding/projection model oracles
+#
+# These build per-sample gradients with the explicit per-sample loop
+# (``tied.loss_and_grad_single``), independent of the vectorised batch path
+# the engine workers use, so the two can be cross-checked.
+# ----------------------------------------------------------------------
+def _tied_loop_grads(p, tokens, y):
+    tokens = np.asarray(tokens, dtype=np.int64)
+    y = np.asarray(y, dtype=np.int64)
+    B = int(tokens.shape[0])
+    out = np.empty((B, p.size), dtype=np.float64)
+    losses = np.empty(B, dtype=np.float64)
+    for i in range(B):
+        loss, grad = tied_mod.loss_and_grad_single(p, int(tokens[i]), int(y[i]))
+        out[i] = grad
+        losses[i] = loss
+    return out, losses
+
+
+def dense_clipped_mean_tied(plan: StepPlan, params: np.ndarray, data, clip: float,
+                            classes: int, dim: int) -> np.ndarray:
+    """Mean of per-sample clipped NET gradients, one dense pass, loop form."""
+    p = tied_mod.unflatten_tied(params, classes, dim)
+    rec = np.asarray([s.record for s in plan.samples], dtype=np.int64)
+    g, _ = _tied_loop_grads(p, data.tokens[rec], data.y[rec])
+    sq = np.einsum("ij,ij->i", g, g)
+    n = np.sqrt(sq)
+    f = np.where(n <= clip, 1.0, clip / np.maximum(n, 1e-300))
+    return np.sum(g * f[:, None], axis=0) / float(g.shape[0])
+
+
+def dense_sample_norms_tied(plan: StepPlan, params: np.ndarray, data,
+                            classes: int, dim: int) -> np.ndarray:
+    """Whole-table per-sample norms of the NET gradient (loop form)."""
+    p = tied_mod.unflatten_tied(params, classes, dim)
+    rec = np.asarray([s.record for s in plan.samples], dtype=np.int64)
+    g, _ = _tied_loop_grads(p, data.tokens[rec], data.y[rec])
+    return np.sqrt(np.einsum("ij,ij->i", g, g))
+
+
+def tied_sample_gradient(record: int, params: np.ndarray, data, classes: int, dim: int) -> np.ndarray:
+    p = tied_mod.unflatten_tied(params, classes, dim)
+    return tied_mod.loss_and_grad_single(p, int(data.tokens[record]), int(data.y[record]))[1]
+
+
+def finite_difference_tied(record: int, params: np.ndarray, data,
+                           classes: int, dim: int, eps: float = 1e-6) -> np.ndarray:
+    p = tied_mod.unflatten_tied(params, classes, dim)
+    return tied_mod.finite_difference(p, int(data.tokens[record]), int(data.y[record]), eps)
 
 
 def finite_difference(record: int, params: np.ndarray, data: Dataset,

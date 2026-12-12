@@ -7,11 +7,13 @@ import numpy as np
 
 from . import grads as grads_mod
 from . import noise as noise_mod
+from . import tied as tied_mod
 from .account import Accountant
-from .data import Dataset, synthetic
+from .data import Dataset, synthetic, tied_synthetic
 from .engine import Engine, EngineConfig, InjectedFailure
 from .process_engine import ProcessEngine, ProcConfig, ProcessError
 from .state import load as load_checkpoint
+from .tied_engine import TiedEngine, TiedEngineConfig
 
 
 def _dataset(args):
@@ -106,6 +108,52 @@ def cmd_train(args):
     return 0
 
 
+def cmd_train_tied(args):
+    data = tied_synthetic(n=args.n, classes=args.classes, dim=args.dim, seed=args.seed + 1)
+    params = tied_mod.init_tied(args.classes, args.dim, seed=args.seed).flat()
+    cfg = TiedEngineConfig(
+        steps=args.steps,
+        batch=args.batch,
+        chunk_size=args.chunks,
+        workers=args.workers,
+        mode=args.mode,
+        sigma=args.sigma,
+        clip=args.clip,
+        lr=args.lr,
+        beta=args.beta,
+        delta=args.delta,
+        seed=args.seed,
+    )
+    engine = TiedEngine(data, params, cfg)
+    if args.load:
+        state = engine.load(args.load)
+        print(json.dumps({"loaded": args.load, "step": state["step"],
+                          "spent_epsilon": state["spent_epsilon"]}), file=sys.stderr)
+    history = []
+    for i in range(args.steps):
+        plan = engine.next_plan()
+        try:
+            result = engine.run_step(plan)
+        except InjectedFailure as exc:
+            print(json.dumps({"step": plan.step, "failed": str(exc)}), file=sys.stderr)
+            continue
+        row = {
+            "step": result.step,
+            "batch": result.batch,
+            "loss": result.loss,
+            "epsilon": result.epsilon,
+            "params_norm": result.params_norm,
+            "grad_norm": float(np.linalg.norm(result.grad)),
+        }
+        history.append(row)
+        print(json.dumps(row, sort_keys=True))
+    if args.save:
+        engine.save(args.save)
+    if args.json:
+        print(json.dumps({"report": engine.report(), "history": history}, sort_keys=True))
+    return 0
+
+
 def cmd_audit(args):
     state = load_checkpoint(args.checkpoint)
     report = {
@@ -173,6 +221,10 @@ def build_parser():
 
     t = sub.add_parser("train", parents=[common])
     t.set_defaults(func=cmd_train)
+
+    tt = sub.add_parser("train-tied", parents=[common],
+                        help="train the tied embedding/projection model")
+    tt.set_defaults(func=cmd_train_tied)
 
     ti = sub.add_parser("train-ipc", parents=[common])
     ti.add_argument("--timeout", type=float, default=5.0)

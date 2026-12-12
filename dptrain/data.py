@@ -4,6 +4,7 @@ No real personal data is used.  Records are immutable once generated; the
 dataset file carries the generator parameters so a run can be audited.
 """
 import json
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -67,3 +68,72 @@ def synthetic(n=1024, dim=8, classes=16, seed=3, noise=0.35, scale=1.0):
         "scale": scale,
     }
     return Dataset(x=x, y=y, classes=classes, dim=dim, meta=meta)
+
+
+@dataclass(frozen=True)
+class TiedDataset:
+    """Records for the tied embedding/projection model.
+
+    Each record is an input token id (an index into the shared table's
+    vocabulary) plus a label.  ``dim`` is the embedding dimension of the
+    shared table, kept here so a run can be audited against the workload.
+    """
+
+    tokens: np.ndarray  # (n,) int64, input token ids in [0, classes)
+    y: np.ndarray  # (n,) int64, labels in [0, classes)
+    classes: int  # vocabulary == number of classes
+    dim: int  # embedding dimension of the shared table
+    meta: dict
+
+    def __len__(self) -> int:
+        return int(self.tokens.shape[0])
+
+    def batch(self, records):
+        idx = np.asarray(records, dtype=np.int64)
+        return self.tokens[idx], self.y[idx]
+
+    def save(self, path) -> None:
+        np.savez(
+            path,
+            tokens=self.tokens,
+            y=self.y,
+            classes=np.int64(self.classes),
+            dim=np.int64(self.dim),
+            meta=np.asarray(json.dumps(self.meta, sort_keys=True)),
+        )
+
+    @classmethod
+    def load(cls, path) -> "TiedDataset":
+        with np.load(path, allow_pickle=False) as z:
+            return cls(
+                tokens=np.asarray(z["tokens"], dtype=np.int64),
+                y=np.asarray(z["y"], dtype=np.int64),
+                classes=int(z["classes"]),
+                dim=int(z["dim"]),
+                meta=json.loads(str(z["meta"])),
+            )
+
+
+def tied_synthetic(n=256, classes=16, dim=8, seed=3, noise=0.35):
+    """Token-input workload for the tied model.
+
+    A fixed random teacher table maps each input token to a label
+    distribution, so the label is predictable from the token through a
+    tied embedding/projection table of shape (classes, dim).
+    """
+    rng = np.random.default_rng(seed)
+    teacher = rng.normal(size=(classes, dim))
+    tokens = rng.integers(0, classes, size=n).astype(np.int64)
+    with np.errstate(all="ignore"):
+        logits = teacher[tokens] @ teacher.T / math.sqrt(float(dim))
+        logits = logits + rng.normal(scale=noise, size=logits.shape)
+    y = np.argmax(logits, axis=1).astype(np.int64)
+    meta = {
+        "kind": "tied-synthetic-teacher",
+        "n": n,
+        "dim": dim,
+        "classes": classes,
+        "seed": seed,
+        "noise": noise,
+    }
+    return TiedDataset(tokens=tokens, y=y, classes=classes, dim=dim, meta=meta)
